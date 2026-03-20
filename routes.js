@@ -253,7 +253,23 @@ router.post('/create-case', async (req, res) => {
             status: 'PENDING',
             timestamp: Date.now()
         });
-        await record.save();
+
+        let saved = false;
+        let lastErr;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+                await record.save();
+                saved = true;
+                break;
+            } catch (err) {
+                lastErr = err;
+                console.warn(`create-case save warning (attempt ${attempt}):`, err.message);
+                if (attempt < 3) await new Promise(r => setTimeout(r, 1000));
+            }
+        }
+        
+        if (!saved) throw lastErr;
+
         res.json({ success: true, data: record });
     } catch (err) {
         console.error('create-case error:', err.message);
@@ -265,7 +281,7 @@ router.post('/create-case', async (req, res) => {
 router.post('/send-to-doctor', async (req, res) => {
     if (!isDbConnected()) return res.json({ success: false, message: 'Offline mode', offline: true });
     try {
-        const { patient, bodyPart, analysisRaw } = req.body;
+        const { patient, bodyPart, analysisRaw, language } = req.body;
 
         // Attempt to parse risk level and suggested stream from analysis raw
         let riskLevel = 'Low';
@@ -304,6 +320,7 @@ router.post('/send-to-doctor', async (req, res) => {
             suggestedStream: suggestedStream,
             patientName: patient?.name || 'Anonymous',
             patientAge: String(patient?.age || 'N/A'),
+            language: language || 'en',
             status: 'PENDING',
             timestamp: Date.now()
         });
@@ -439,7 +456,9 @@ router.get('/patient-status/:caseId', async (req, res) => {
                 status: record.status === 'VERIFIED' ? 'agreed' : 'modified',
                 modifiedAnalysis: analysisForPatient,
                 doctorNotes: record.doctorNotes,
-                patientLanguage: record.language || 'en'
+                patientLanguage: record.language || 'en',
+                aiAccuracy: record.aiAccuracy ?? (record.status === 'VERIFIED' ? 100 : 0),
+                doctorCorrection: record.doctorCorrection ?? (record.status === 'VERIFIED' ? 0 : 0)
             });
         } else if (record.status === 'REJECTED') {
             res.json({ status: 'rejected' });
@@ -687,65 +706,146 @@ async function callGeminiWithRetry(prompt, systemInstruction, responseMimeType =
 }
 
 async function translateObject(obj, targetLanguage) {
-    if (!obj || targetLanguage === 'en') return obj;
+    if (!obj || !targetLanguage || targetLanguage === 'en' || targetLanguage.toLowerCase() === 'english') return obj;
 
-    const prompt = `Translate the following medical analysis JSON object into ${targetLanguage}. 
-Maintain the exact same JSON structure. Translation must be accurate and medical.
-Keep the keys in English as they are.
-Object: ${JSON.stringify(obj)}
+    // Ensure we have a valid 2-letter language code
+    const langMap = {
+        'telugu': 'te',
+        'hindi': 'hi',
+        'tamil': 'ta',
+        'kannada': 'kn',
+        'malayalam': 'ml',
+        'spanish': 'es',
+        'french': 'fr'
+    };
 
-STRICT INSTRUCTION: Return ONLY the translated JSON object. No markdown, no extra text.`;
-
-    try {
-        const data = await callGeminiWithRetry(prompt, `You are a professional medical translator into ${targetLanguage}.`);
-        const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-
-        // Strip markdown fences
-        let cleanStr = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
-        const jsonMatch = cleanStr.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-            return JSON.parse(jsonMatch[0]);
-        }
-        return obj; // Fallback to original
-    } catch (e) {
-        console.error("Translation failed:", e);
-        return obj;
+    let targetCode = targetLanguage.toLowerCase();
+    if (targetCode.length > 2) {
+        targetCode = langMap[targetCode] || 'en';
     }
+
+    if (targetCode === 'en') return obj;
+
+    // Helper to extract texts to translate and their paths
+    const paths = [];
+    const texts = [];
+
+    function extractTexts(current, path) {
+        if (typeof current === 'string') {
+            paths.push(path);
+            texts.push(current);
+        } else if (Array.isArray(current)) {
+            current.forEach((val, idx) => extractTexts(val, [...path, idx]));
+        } else if (current !== null && typeof current === 'object') {
+            Object.keys(current).forEach(key => extractTexts(current[key], [...path, key]));
+        }
+    }
+
+    extractTexts(obj, []);
+
+    if (texts.length === 0) return obj;
+
+    const translatedTexts = [];
+    const CHUNK_SIZE = 3; // Small chunks to avoid 503 limits on big arrays
+
+    for (let i = 0; i < texts.length; i += CHUNK_SIZE) {
+        const chunk = texts.slice(i, i + CHUNK_SIZE);
+        let chunkSuccess = false;
+
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const response = await fetch('https://api.langbly.com/language/translate/v2', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${process.env.LANGBLY_API_KEY}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        q: chunk,
+                        target: targetCode,
+                        format: 'text'
+                    })
+                });
+
+                if (!response.ok) {
+                    console.error(`Langbly Translation failed (attempt ${attempt + 1}) with status:`, response.status);
+                    if (attempt === 2) throw new Error(`Status ${response.status}`);
+                    await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+                    continue;
+                }
+
+                const data = await response.json();
+                const translations = data.data?.translations;
+                if (!translations || !Array.isArray(translations)) throw new Error("Translation payload missing");
+
+                translations.forEach(t => translatedTexts.push(t.translatedText));
+                chunkSuccess = true;
+                break;
+            } catch (e) {
+                console.error(`Langbly Translation error for chunk (attempt ${attempt + 1}):`, e.message);
+                if (attempt === 2) return obj; // fallback to original on persistent failure
+                await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+            }
+        }
+        if (!chunkSuccess) return obj;
+    }
+
+    // Reconstruct the translated object
+    const translatedObj = JSON.parse(JSON.stringify(obj));
+
+    paths.forEach((path, i) => {
+        let current = translatedObj;
+        for (let j = 0; j < path.length - 1; j++) {
+            current = current[path[j]];
+        }
+        if (translatedTexts[i]) {
+            current[path[path.length - 1]] = translatedTexts[i];
+        }
+    });
+
+    return translatedObj;
+
 }
 
 router.post('/analyze-patient', async (req, res) => {
     try {
-        const { age, gender, bp, sugar, bodyPart, intensity, duration, activity, swelling, symptoms, injury } = req.body;
+        const { patientName, patientAge, painLocation, severity, duration, notes, additionalSymptoms, language } = req.body;
 
         // Check cache first
-        const cacheKey = JSON.stringify({ age, gender, bodyPart, intensity, duration, symptoms });
+        const cacheKey = JSON.stringify({ patientName, patientAge, painLocation, severity, duration, notes, additionalSymptoms });
         if (patientAnalysisCache.has(cacheKey)) {
             console.log('Serving patient analysis from cache.');
-            return res.json({ result: patientAnalysisCache.get(cacheKey) });
+            let cachedResult = patientAnalysisCache.get(cacheKey);
+
+            // Translate into localized language using Langbly if requested
+            const requestedLang = language || 'English';
+            if (requestedLang.toLowerCase() !== 'english' && requestedLang.toLowerCase() !== 'en') {
+                const localized = await translateObject(cachedResult, requestedLang);
+                cachedResult = {
+                    english: cachedResult,
+                    localized: localized
+                };
+            }
+            return res.json({ result: cachedResult });
         }
 
         const prompt = `Medical assessment for localized pain.
 Patient Details:
-- Age: ${age}
-- Gender: ${gender}
-- Blood Pressure: ${bp || 'Not provided'}
-- Sugar Level: ${sugar || 'Not provided'}
+- Name: ${patientName || 'Unknown'}
+- Age: ${patientAge || 'Unknown'}
 
 Pain Details:
-- Location: ${bodyPart}
-- Intensity: ${intensity}
-- Duration: ${duration} days
-- Trigger Activity: ${activity}
-- Swelling: ${swelling}
-- Other Symptoms: ${symptoms || 'None'}
-- Previous Injury: ${injury}
-- Requested Language: ${req.body.language || 'English'}
+- Location: ${painLocation || 'Unknown'}
+- Intensity: ${severity || 'Unknown'}
+- Duration: ${duration || 'Unknown'}
+- Context/Notes: ${notes || 'None'}
+- Additional Symptoms/Injury: ${additionalSymptoms || 'None'}
+- Requested Language: ${language || 'English'}
 
-IMPORTANT: If the requested language is NOT English, you MUST return a JSON object with TWO top-level keys: "english" and "localized".
-Both keys must contain identical structured medical reports, one in English and one in the requested language.
-If the requested language IS English, just return the report object directly.
+IMPORTANT: ALWAYS return the report strictly in English. NEVER translate the structure or content into another language yourself.
+Do NOT nest the report inside "english" or "localized" keys. Return the exact JSON structure below.
 
-Each report object MUST use these exact keys:
+The JSON structure MUST use these exact keys:
 {
   "typesOfPain": ["type 1", "type 2"],
   "possibleDiseases": ["disease 1", "disease 2"],
@@ -779,16 +879,30 @@ Each report object MUST use these exact keys:
                 finalResult = { raw: resultText };
             }
 
-            res.json({ result: finalResult });
+            // Translate into localized language using Langbly if requested
+            const requestedLang = req.body.language || 'English';
+            let finalOutput = finalResult;
+            if (requestedLang.toLowerCase() !== 'english' && requestedLang.toLowerCase() !== 'en') {
+                const localized = await translateObject(finalResult, requestedLang);
+                finalOutput = {
+                    english: finalResult,
+                    localized: localized
+                };
+            }
+
+            // Save standard English result to cache for future requests
+            patientAnalysisCache.set(cacheKey, finalResult);
+
+            res.json({ result: finalOutput });
         } catch (geminiError) {
             console.error('Gemini API exhausted or failed. Using medical fallback for patient analysis.', geminiError.message);
 
             // Comprehensive medical fallback for localized pain
-            const fallback = {
+            let fallback = {
                 typesOfPain: ["Somatic localized pain", "Musculoskeletal tension"],
                 possibleDiseases: ["Muscle strain", "Minor inflammation", "Local tissue fatigue"],
                 causes: ["Overuse or repetitive motion", "Postural stress", "Minor physical impact"],
-                riskLevel: intensity === 'High' ? "Moderate" : "Low",
+                riskLevel: severity === 'High' ? "Moderate" : "Low",
                 homeRemedies: ["Rest the affected area", "Apply ice pack for 15 mins", "Gentle range-of-motion stretching"],
                 foodGuidance: ["Stay hydrated (8+ glasses of water)", "Increase magnesium-rich foods (spinach, nuts)", "Vitamin C for tissue repair"],
                 medicineGuidance: ["Consider OTC Ibuprofen or Paracetamol for pain", "Topical pain relief creams", "Consult pharmacist for dosage"],
@@ -797,7 +911,17 @@ Each report object MUST use these exact keys:
                 emergencyWarningSigns: ["Sudden numbness or tingling", "Loss of bladder/bowel control", "Severe, worsening localized swelling"]
             };
 
-            res.json({ result: fallback });
+            const requestedLang = language || 'English';
+            let finalOutput = fallback;
+            if (requestedLang.toLowerCase() !== 'english' && requestedLang.toLowerCase() !== 'en') {
+                const localizedFallback = await translateObject(fallback, requestedLang);
+                finalOutput = {
+                    english: fallback,
+                    localized: localizedFallback
+                };
+            }
+
+            res.json({ result: finalOutput });
         }
     } catch (error) {
         console.error('Error in analyze-patient:', error);
@@ -914,6 +1038,300 @@ Provide the output strictly as a valid JSON array of exactly 5 strings:
     } catch (error) {
         console.error('Error in health-suggestions:', error);
         res.status(500).json({ error: 'Failed to fetch suggestions.', details: error.message });
+    }
+});
+
+// ============================================================
+// DOCTOR VERIFICATION HELPERS
+// ============================================================
+
+async function validateMedicalContent(doctorAnalysis) {
+    try {
+        let textBlock = "";
+        if (typeof doctorAnalysis === 'string') {
+            textBlock = doctorAnalysis;
+        } else if (typeof doctorAnalysis === 'object' && doctorAnalysis !== null) {
+            textBlock = Object.values(doctorAnalysis).map(val =>
+                Array.isArray(val) ? val.join(", ") : String(val)
+            ).join(" ");
+        }
+
+        const prompt = `CRITICAL MEDICAL CONTENT AUDIT:
+Determine if the following text is EXCLUSIVELY and GENUINELY a medical, healthcare, or clinical analysis.
+
+STRICT REJECTION RULES:
+- If the text contains ANY mention of: banking, finance, account numbers, transactions, money, shopping, customer service, or anything unrelated to clinical health, respond "NO".
+- If the text is general conversation or nonsensical, respond "NO".
+- If the text is a legitimate medical report or clinical advice, respond "YES".
+
+Respond with exactly one word: YES or NO.
+
+Content:
+"${textBlock}"
+
+Decision:`;
+
+        const data = await callGeminiWithRetry(prompt, "You are a hardline medical data auditor. You have a zero-tolerance policy for unrelated content.");
+        const resultText = (data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+        console.log(`[DEBUG] Gemini Validation Raw Response: "${resultText}"`);
+
+        let decision = resultText.toUpperCase();
+        try {
+            const cleanJson = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
+            const parsed = JSON.parse(cleanJson);
+            if (parsed.DECISION) decision = parsed.DECISION.toUpperCase();
+            else if (parsed.decision) decision = parsed.decision.toUpperCase();
+            else if (parsed.Decision) decision = parsed.Decision.toUpperCase();
+        } catch (e) {
+        }
+
+        return decision.includes("YES") && !decision.includes("NO");
+    } catch (error) {
+        console.error("Gemini Validation Error:", error);
+        return false;
+    }
+}
+
+function calculateAiAccuracy(aiAnalysis, doctorAnalysis) {
+    const fields = [
+        "typesOfPain", "possibleDiseases", "causesOfProblem", "riskLevel", "homeRemedies",
+        "foodDeficiencyGuidance", "medicinesGuidance", "doctorConsultation", "preventionTips", "emergencyWarningSigns"
+    ];
+
+    const mapping = {
+        "causesOfProblem": "causes",
+        "foodDeficiencyGuidance": "foodGuidance",
+        "medicinesGuidance": "medicineGuidance"
+    };
+
+    let matchingFields = 0;
+    fields.forEach(field => {
+        const aiField = mapping[field] || field;
+
+        const aiVal = (aiAnalysis[aiField] || "").toString().toLowerCase().trim();
+        const docVal = (doctorAnalysis[field] || "").toString().toLowerCase().trim();
+
+        if (aiVal === docVal || (aiVal && docVal && (aiVal.includes(docVal) || docVal.includes(aiVal)))) {
+            matchingFields++;
+        }
+    });
+
+    const aiAccuracy = (matchingFields / fields.length) * 100;
+    return {
+        aiAccuracy,
+        doctorCorrection: 100 - aiAccuracy
+    };
+}
+
+function getEnglishAnalysis(analysis) {
+    if (!analysis) return {};
+    if (analysis.english) return analysis.english;
+    if (typeof analysis === 'string') {
+        try {
+            return JSON.parse(analysis);
+        } catch (e) {
+            return {};
+        }
+    }
+    return analysis;
+}
+
+// ============================================================
+// DOCTOR VERIFICATION ROUTES
+// ============================================================
+
+// 1. Reject Button
+router.post('/doctor/reject-report', protectDoctorRoute, async (req, res) => {
+    try {
+        const { recordId, rejectionReason } = req.body;
+        const doctor = await Doctor.findOne({ doctorId: req.doctor.doctorId });
+
+        const updated = await PainRecord.findByIdAndUpdate(recordId, {
+            verificationStatus: 'rejected',
+            rejectionReason: rejectionReason || "",
+            doctorId: doctor ? doctor._id : null,
+            rejectedAt: new Date(),
+            status: 'REJECTED'
+        }, { new: true });
+
+        if (!updated) return res.status(404).json({ success: false, message: "Record not found" });
+        res.json({ success: true, message: "Report rejected successfully." });
+    } catch (error) {
+        console.error("Reject report error:", error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// 2. Approve Button
+router.post('/doctor/approve-report', protectDoctorRoute, async (req, res) => {
+    try {
+        const { recordId } = req.body;
+        const record = await PainRecord.findById(recordId);
+        if (!record) return res.status(404).json({ success: false, message: "Record not found" });
+
+        const doctor = await Doctor.findOne({ doctorId: req.doctor.doctorId });
+        const aiAnalysis = getEnglishAnalysis(record.aiAnalysis);
+
+        record.doctorAnalysis = aiAnalysis;
+        record.verificationStatus = 'approved';
+        record.doctorId = doctor ? doctor._id : null;
+        record.approvedAt = new Date();
+        record.aiAccuracy = 100;
+        record.doctorCorrection = 0;
+        record.status = 'VERIFIED';
+
+        await record.save();
+        res.json({ success: true, message: "Report approved with 100% AI accuracy." });
+    } catch (error) {
+        console.error("Approve report error:", error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// 3. Modify & Approve Button
+router.post('/doctor/modify-approve-report', protectDoctorRoute, async (req, res) => {
+    try {
+        const { recordId, doctorAnalysis } = req.body;
+
+        const isValid = await validateMedicalContent(doctorAnalysis);
+        if (!isValid) {
+            return res.json({
+                success: false,
+                message: "This data is not related to health."
+            });
+        }
+
+        const record = await PainRecord.findById(recordId);
+        if (!record) return res.status(404).json({ success: false, message: "Record not found" });
+
+        const doctor = await Doctor.findOne({ doctorId: req.doctor.doctorId });
+        const aiAnalysis = getEnglishAnalysis(record.aiAnalysis);
+
+        const { aiAccuracy, doctorCorrection } = calculateAiAccuracy(aiAnalysis, doctorAnalysis);
+
+        record.doctorAnalysis = doctorAnalysis;
+        record.verificationStatus = 'modifiedApproved';
+        record.doctorId = doctor ? doctor._id : null;
+        record.approvedAt = new Date();
+        record.aiAccuracy = aiAccuracy;
+        record.doctorCorrection = doctorCorrection;
+        record.status = 'MODIFIED_VERIFIED';
+
+        await record.save();
+        res.json({
+            success: true,
+            message: "Modified report approved successfully.",
+            aiAccuracy,
+            doctorCorrection
+        });
+    } catch (error) {
+        console.error("Modify & Approve report error:", error);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// ============================================================
+// Text to Speech (Camb AI Integration)
+// ============================================================
+router.post('/tts', async (req, res) => {
+    try {
+        const { text, language } = req.body;
+        
+        let languageId = 'en-us';
+        if (language && (language.toLowerCase() === 'te' || language.toLowerCase() === 'telugu')) {
+            languageId = 'te-in';
+        }
+
+        // Helper to split text into chunks of <= 450 characters without breaking words
+        function splitText(str, maxLength = 450) {
+            const chunks = [];
+            let start = 0;
+            while (start < str.length) {
+                if (str.length - start <= maxLength) {
+                    chunks.push(str.slice(start).trim());
+                    break;
+                }
+                let end = start + maxLength;
+                let lastSpace = str.lastIndexOf(' ', end);
+                let lastPunc = Math.max(
+                    str.lastIndexOf('.', end),
+                    str.lastIndexOf('!', end),
+                    str.lastIndexOf('?', end),
+                    str.lastIndexOf('\n', end)
+                );
+                // Prefer punctuation if it's within the last 150 chars of the chunk limit
+                if (lastPunc > start && (end - lastPunc) < 150) {
+                    end = lastPunc + 1;
+                } else if (lastSpace > start) {
+                    end = lastSpace;
+                }
+                chunks.push(str.slice(start, end).trim());
+                start = end;
+            }
+            return chunks.filter(c => c.length > 0);
+        }
+
+        const chunks = splitText(text || "", 450);
+        let combinedBuffer = Buffer.alloc(0);
+
+        for (const chunk of chunks) {
+            const payload = {
+                text: chunk,
+                voice_id: 147319, // Verified multilingual voice on Camb AI
+                language: languageId
+            };
+
+            let chunkSuccess = false;
+            for (let retry = 0; retry < 3; retry++) {
+                try {
+                    const response = await fetch(`https://client.camb.ai/apis/tts-stream`, {
+                        method: 'POST',
+                        headers: { 
+                            'x-api-key': process.env.CAMBAI_API_KEY,
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        const errorText = await response.text();
+                        console.error(`Camb AI TTS error HTTP status ${response.status} (retry ${retry}):`, errorText.substring(0, 200));
+                        if (retry < 2) {
+                            await new Promise(r => setTimeout(r, 1000));
+                            continue;
+                        }
+                        
+                        // If it fails on the first chunk, throw error. If it fails later, return what we have so far
+                        if (combinedBuffer.length === 0) {
+                            return res.status(response.status).json({ success: false, error: 'Camb AI API failed: ' + errorText.substring(0, 100) });
+                        } else {
+                            break;
+                        }
+                    }
+                    
+                    const arrayBuffer = await response.arrayBuffer();
+                    combinedBuffer = Buffer.concat([combinedBuffer, Buffer.from(arrayBuffer)]);
+                    chunkSuccess = true;
+                    break;
+                } catch (e) {
+                    console.error(`Camb AI TTS fetch error (retry ${retry}):`, e.message);
+                    if (retry < 2) {
+                        await new Promise(r => setTimeout(r, 1000));
+                    } else if (combinedBuffer.length === 0) {
+                        throw e;
+                    }
+                }
+            }
+            if (!chunkSuccess && combinedBuffer.length > 0) break;
+        }
+        
+        // Stream the stitched audio buffer directly to the client
+        res.set('Content-Type', 'audio/mpeg');
+        res.send(combinedBuffer);
+
+    } catch (err) {
+        console.error('TTS endpoint error:', err);
+        res.status(500).json({ success: false, error: err.message });
     }
 });
 

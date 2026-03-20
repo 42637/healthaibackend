@@ -82,6 +82,35 @@ const painRecordSchema = new mongoose.Schema({
   },
   verifiedAt: {
     type: Date
+  },
+  // New fields for Doctor Verification Workflow
+  doctorAnalysis: {
+    type: Object
+  },
+  aiAccuracy: {
+    type: Number
+  },
+  doctorCorrection: {
+    type: Number
+  },
+  verificationStatus: {
+    type: String
+  },
+  doctorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Doctor'
+  },
+  approvedAt: {
+    type: Date
+  },
+  rejectedAt: {
+    type: Date
+  },
+  validationStatus: {
+    type: Boolean
+  },
+  rejectionReason: {
+    type: String
   }
 });
 
